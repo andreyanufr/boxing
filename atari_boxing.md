@@ -1,0 +1,37 @@
+# Two-agent Atari Boxing
+
+## Goal and installation
+
+Run Atari 2600 Boxing headlessly on Linux with two independent local vision-language models (OpenVINO or PyTorch in either slot). Use PettingZoo's `boxing_v2.parallel_env`, not RetroArch or Stable Retro. There is no character selection, Genesis core, BIOS, desktop input, or Mortal Kombat ROM.
+
+From the repository root, run `./install_boxing.sh`, then `env/bin/python smoke_run.py`. The installer creates `env`, installs the Atari dependencies, and copies Boxing from the installed ALE-Py package to `atari_roms/ROM/boxing/boxing.bin`. Use only assets you are entitled to use; do not redistribute the ROM. The smoke check resets the game but does not run inference. Qwen additionally requires compatible `optimum-intel[openvino]`, Transformers, PyTorch and a local vision export with processor configs. The game installer does not install this model stack. Recording requires FFmpeg with libx264 on PATH.
+
+## Run
+
+Verified on Linux with Python 3.14.4, PettingZoo 1.28.0, ALE-Py 0.12.1, multi-agent-ale-py 0.1.12, OpenVINO 2026.5.0, Optimum Intel 2.4.0.dev0+c38cbc0, Transformers 5.15.1 and Pillow 13.0.0. Run `env/bin/python -m unittest test_boxing` for asset-free action and worker policy checks.
+
+```bash
+HF_HUB_OFFLINE=1 env/bin/python -m mk_duel \
+  --model1 Qwen3.8-27B-int3-ov --model2 Qwen3.8-27B-int3-ov \
+  --inference-timeout-ms 120000 --dry-run
+```
+
+Dry run records one joint step and requires two valid model answers; use it as a preflight. Remove `--dry-run` for a match. `--max-frames` caps joint steps (default 1000); `--fps` sets playback speed (30), not inference pacing. `--seed` defaults to 1. Both model paths are required. `--device` defaults to CPU, `--startup-timeout-seconds` to 300, `--rom-root` to the project's `atari_roms`. `--output` defaults to a new timestamped MP4 under `artifacts/`. See `env/bin/python -m mk_duel --help`.
+
+## Decision and timing contract
+
+Before step 0 each model sees the reset frame and writes itself one strategy note (up to 96 new tokens, within the startup timeout). This does not advance the game. Only that worker reuses its note. Set `--max-new-tokens` to a positive integer to limit each action reply (default 32). Both the planning prompt and every action prompt state the exact per-step limit. A truncated, invalid JSON reply still results in neutral input.
+
+P1 is `first_0` (white); P2 is `second_0` (black). Both see the same unannotated RGB image (210 rows by 160 columns), step index and cumulative environment rewards before acting. The screen supplies scores and clock; returns are not absolute scoreboard values. Coordinates, health, and exact timer telemetry are not extracted. Rules, joystick mapping, and per-slot instructions are editable in `mk_duel/instructions/`.
+
+Each worker loads one model and processor from local files without remote code. An export with `openvino_language_model.xml` uses `OVModelForVisualCausalLM` on `--device`. A Transformers PyTorch checkpoint uses `AutoModelForMultimodalLM` with Accelerate's balanced device map across all visible CUDA GPUs; CPU/disk offload and partial GPU coverage are rejected. Set `CUDA_VISIBLE_DEVICES` before launching to limit visibility. Two PyTorch slots must fit concurrently. For a mixed run, install `accelerate` in the project environment, download `Qwen/Qwen3.8-27B` with `env/bin/hf download Qwen/Qwen3.8-27B --local-dir /path/to/Qwen3.8-27B`, and substitute that directory for either model in the dry-run command above.
+
+Each decision is independent, with no history. Accept exactly one JSON object with one integer `action` in 0..17; apply it for one environment step. Neither text nor paths from the model are executed. Both inputs reach one `game.step` call. Step 0 uses the reset image; recorded frame 0 shows the outcome of that decision. Stop on termination, truncation, or the step limit. The scoring rules and action table follow the [PettingZoo Boxing reference](https://pettingzoo.farama.org/environments/atari/boxing/).
+
+Use independent monotonic wall-clock budgets (default 200 ms). A malformed answer applies neutral (0) for that step. A timeout or inference failure disables that worker for the remainder of the run; subsequent inputs are neutral, with no automatic reload. A model load failure stops startup. Real two-model CPU decisions on this host took about 30 seconds: the default is a deadline, not a performance claim. Game time waits for decisions; playback speed is independent.
+
+## Artifacts and acceptance
+
+Keep one MP4 frame and one JSONL row per joint decision, plus a run manifest with both model paths, dependency versions, seed, ROM hash, device and configuration. Show player identities, model names, decision statuses and step number on every recorded frame. Log bounded raw outputs, applied actions, wall-clock latency, rewards, and termination flags. Never overwrite an existing recording. Do not share model files or ROM contents in logs.
+
+Acceptance: reset the installed game; verify both controller slots and the 18-value mapping; exercise valid, invalid and timed-out decisions; run two local Qwen models on the same Boxing observation; verify frame count against sidecar rows. Do not claim a full match from a one-step preflight.

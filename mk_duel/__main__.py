@@ -1,0 +1,98 @@
+"""Run a headless two-model PettingZoo Atari Boxing match."""
+
+import argparse
+import hashlib
+import json
+import signal
+import sys
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from importlib.metadata import version
+from pathlib import Path
+
+from .agents import Players
+from .boxing import ROM_ROOT, open_game
+from .recording import recording
+
+
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ('--model1', '--model2'):
+        parser.add_argument(option, required=True, type=Path)
+    parser.add_argument('--rom-root', type=Path, default=ROM_ROOT)
+    parser.add_argument('--device', default='CPU')
+    parser.add_argument('--seed', type=int, default=1)
+    parser.add_argument('--fps', type=int, default=30)
+    parser.add_argument('--max-frames', type=int, default=1000)
+    parser.add_argument('--max-new-tokens', type=int, default=32, help='maximum generated tokens per action (default: 32)')
+    parser.add_argument('--inference-timeout-ms', type=int, default=200)
+    parser.add_argument('--startup-timeout-seconds', type=int, default=300)
+    parser.add_argument('--dry-run', action='store_true', help='require two valid decisions and record one joint step')
+    parser.add_argument('--output', type=Path, default=Path('artifacts') / datetime.now().strftime('boxing-%Y%m%d-%H%M%S-%f.mp4'))
+    args = parser.parse_args(argv)
+    for key in ('max_frames', 'max_new_tokens', 'fps', 'startup_timeout_seconds', 'inference_timeout_ms'):
+        if getattr(args, key) <= 0:
+            parser.error(f'{key} must be positive')
+    if args.seed < 0 or args.output.suffix.lower() != '.mp4':
+        parser.error('use a nonnegative seed and an .mp4 output')
+    for path in (args.model1, args.model2):
+        if not path.is_dir():
+            parser.error(f'local model directory not found: {path}')
+    return args
+
+
+def run(args):
+    models = {'first_0': args.model1.resolve(), 'second_0': args.model2.resolve()}
+    names = {slot: path.name for slot, path in models.items()}
+    manifest = {**vars(args), 'models': models, 'backend': 'boxing_v2.parallel_env',
+                'versions': {name: version(name) for name in ('pettingzoo', 'ale-py', 'multi-agent-ale-py',
+                             'openvino', 'optimum-intel', 'transformers', 'pillow', 'numpy')}}
+    print(json.dumps(manifest, default=str), flush=True)
+    with ExitStack() as stack:
+        game = open_game(args.rom_root)
+        stack.callback(game.close)
+        obs, _ = game.reset(seed=args.seed)
+        if list(obs) != list(models) or list(game.unwrapped.action_mapping) != list(range(18)):
+            raise RuntimeError('unexpected Boxing controller mapping')
+        manifest['rom_sha256'] = hashlib.sha256((args.rom_root / 'ROM/boxing/boxing.bin').read_bytes()).hexdigest()
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        for path in (args.output, args.output.with_suffix('.jsonl'), args.output.with_suffix('.manifest.json')):
+            if path.exists():
+                raise FileExistsError(f'refusing to replace {path}')
+        args.output.with_suffix('.manifest.json').write_text(json.dumps(manifest, default=str, indent=2))
+        players = Players()
+        stack.callback(players.close)
+        players.start(models, args.device, args.startup_timeout_seconds, obs['first_0'], args.max_new_tokens)
+        append = stack.enter_context(recording(args.output, args.fps, names))
+        returns = dict.fromkeys(models, 0)
+        last_applied = {}
+        for step in range(1 if args.dry_run else args.max_frames):
+            decisions = players.decide(obs['first_0'], {'step': step, 'returns': returns}, args.inference_timeout_ms/1000,
+                                       last_applied)
+            applied = {slot: item['action'] for slot, item in decisions.items()}
+            obs, rewards, terminated, truncated, _ = game.step(applied)
+            last_applied = applied
+            rewards = {slot: int(reward) for slot, reward in rewards.items()}
+            for slot in models:
+                returns[slot] += rewards[slot]
+            frame = obs.get('first_0')
+            append(frame if frame is not None else game.render(), dict(step=step, timestamp=datetime.now(timezone.utc).isoformat(),
+                   models=names, decisions=decisions, rewards=rewards, returns=returns,
+                   terminated=terminated, truncated=truncated))
+            if args.dry_run and any(item['status'] != 'ok' for item in decisions.values()):
+                raise RuntimeError(f'dry run required two valid decisions: {decisions}')
+            if not game.agents or all(terminated.values()) or all(truncated.values()):
+                break
+    print(f'Recorded {step+1} joint steps: {args.output}')
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        run(arguments())
+    except (OSError, RuntimeError, ValueError, EOFError, ImportError) as exc:
+        sys.exit(f'Boxing startup/match failed: {exc}')
