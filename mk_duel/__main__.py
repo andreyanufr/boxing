@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
 
-from .agents import Players
+from .agents import RELEASE, Players, press_frames
 from .boxing import ROM_ROOT, open_game
 from .recording import recording
 
@@ -25,12 +25,14 @@ def arguments(argv=None):
     parser.add_argument('--fps', type=int, default=30)
     parser.add_argument('--max-frames', type=int, default=1000)
     parser.add_argument('--max-new-tokens', type=int, default=32, help='maximum generated tokens per action (default: 32)')
+    parser.add_argument('--frames-per-decision', type=int, default=8,
+                        help='game frames each chosen action is held for (default: 8)')
     parser.add_argument('--inference-timeout-ms', type=int, default=200)
     parser.add_argument('--startup-timeout-seconds', type=int, default=300)
     parser.add_argument('--dry-run', action='store_true', help='require two valid decisions and record one joint step')
     parser.add_argument('--output', type=Path, default=Path('artifacts') / datetime.now().strftime('boxing-%Y%m%d-%H%M%S-%f.mp4'))
     args = parser.parse_args(argv)
-    for key in ('max_frames', 'max_new_tokens', 'fps', 'startup_timeout_seconds', 'inference_timeout_ms'):
+    for key in ('max_frames', 'max_new_tokens', 'frames_per_decision', 'fps', 'startup_timeout_seconds', 'inference_timeout_ms'):
         if getattr(args, key) <= 0:
             parser.error(f'{key} must be positive')
     if args.seed < 0 or args.output.suffix.lower() != '.mp4':
@@ -62,7 +64,8 @@ def run(args):
         args.output.with_suffix('.manifest.json').write_text(json.dumps(manifest, default=str, indent=2))
         players = Players()
         stack.callback(players.close)
-        players.start(models, args.device, args.startup_timeout_seconds, obs['first_0'], args.max_new_tokens)
+        players.start(models, args.device, args.startup_timeout_seconds, obs['first_0'], args.max_new_tokens,
+                      args.frames_per_decision)
         append = stack.enter_context(recording(args.output, args.fps, names))
         returns = dict.fromkeys(models, 0)
         last_applied = {}
@@ -70,14 +73,21 @@ def run(args):
             decisions = players.decide(obs['first_0'], {'step': step, 'returns': returns}, args.inference_timeout_ms/1000,
                                        last_applied)
             applied = {slot: item['action'] for slot, item in decisions.items()}
-            obs, rewards, terminated, truncated, _ = game.step(applied)
+            rewards = dict.fromkeys(models, 0)
+            released = {slot: RELEASE.get(choice, choice) for slot, choice in applied.items()}
+            for frames in range(1, args.frames_per_decision+1):
+                held = applied if frames <= press_frames(args.frames_per_decision) else released
+                obs, frame_rewards, terminated, truncated, _ = game.step(held)
+                for slot, reward in frame_rewards.items():
+                    rewards[slot] += int(reward)
+                if not game.agents or all(terminated.values()) or all(truncated.values()):
+                    break
             last_applied = applied
-            rewards = {slot: int(reward) for slot, reward in rewards.items()}
             for slot in models:
                 returns[slot] += rewards[slot]
             frame = obs.get('first_0')
             append(frame if frame is not None else game.render(), dict(step=step, timestamp=datetime.now(timezone.utc).isoformat(),
-                   models=names, decisions=decisions, rewards=rewards, returns=returns,
+                   frames=frames, models=names, decisions=decisions, rewards=rewards, returns=returns,
                    terminated=terminated, truncated=truncated))
             if args.dry_run and any(item['status'] != 'ok' for item in decisions.values()):
                 raise RuntimeError(f'dry run required two valid decisions: {decisions}')

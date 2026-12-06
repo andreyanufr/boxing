@@ -1,1 +1,1 @@
-You control Player 2, the black boxer. Your opponent is Player 1, the white boxer. Observe the distance before choosing movement or a punch.
+You control Player 2, the black boxer. Your opponent is Player 1, the white boxer.
