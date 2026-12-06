@@ -23,10 +23,11 @@ def arguments(argv=None):
     parser.add_argument('--device', default='CPU')
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--fps', type=int, default=30)
-    parser.add_argument('--max-frames', type=int, default=1000)
+    parser.add_argument('--max-frames', '--max-steps', dest='max_frames', type=int, default=1000,
+                        help='maximum joint decision steps (default: 1000)')
     parser.add_argument('--max-new-tokens', type=int, default=32, help='maximum generated tokens per action (default: 32)')
-    parser.add_argument('--frames-per-decision', type=int, default=8,
-                        help='game frames each chosen action is held for (default: 8)')
+    parser.add_argument('--frames-per-decision', type=int, default=6,
+                        help='game frames each chosen action is held for (default: 6)')
     parser.add_argument('--inference-timeout-ms', type=int, default=200)
     parser.add_argument('--startup-timeout-seconds', type=int, default=300)
     parser.add_argument('--dry-run', action='store_true', help='require two valid decisions and record one joint step')
@@ -69,24 +70,28 @@ def run(args):
         append = stack.enter_context(recording(args.output, args.fps, names))
         returns = dict.fromkeys(models, 0)
         last_applied = {}
+        last_rewards = {}
         for step in range(1 if args.dry_run else args.max_frames):
             decisions = players.decide(obs['first_0'], {'step': step, 'returns': returns}, args.inference_timeout_ms/1000,
-                                       last_applied)
+                                       last_applied, last_rewards)
             applied = {slot: item['action'] for slot, item in decisions.items()}
             rewards = dict.fromkeys(models, 0)
             released = {slot: RELEASE.get(choice, choice) for slot, choice in applied.items()}
+            step_frames = []
             for frames in range(1, args.frames_per_decision+1):
                 held = applied if frames <= press_frames(args.frames_per_decision) else released
                 obs, frame_rewards, terminated, truncated, _ = game.step(held)
                 for slot, reward in frame_rewards.items():
                     rewards[slot] += int(reward)
+                frame = obs.get('first_0')
+                step_frames.append(frame if frame is not None else game.render())
                 if not game.agents or all(terminated.values()) or all(truncated.values()):
                     break
             last_applied = applied
+            last_rewards = rewards
             for slot in models:
                 returns[slot] += rewards[slot]
-            frame = obs.get('first_0')
-            append(frame if frame is not None else game.render(), dict(step=step, timestamp=datetime.now(timezone.utc).isoformat(),
+            append(step_frames, dict(step=step, timestamp=datetime.now(timezone.utc).isoformat(),
                    frames=frames, models=names, decisions=decisions, rewards=rewards, returns=returns,
                    terminated=terminated, truncated=truncated))
             if args.dry_run and any(item['status'] != 'ok' for item in decisions.values()):

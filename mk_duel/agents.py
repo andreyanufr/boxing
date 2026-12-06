@@ -1,18 +1,21 @@
 import json
 import multiprocessing
+import os
 from multiprocessing.connection import wait
 from pathlib import Path
 from time import monotonic
 
 
 RULES = Path(__file__).with_name('instructions')
-IMAGE_SCALE = 3
+IMAGE_SCALE = 2
+HISTORY_WINDOW = 40
+ACTION_PREFILL = '{"action":'
 # Boxing throws a punch only on a new FIRE press, so fire actions are released after the press frames.
 RELEASE = {1: 0, **{fire: fire - 8 for fire in range(10, 18)}}
 
 
 def press_frames(frames_per_decision):
-    return max(1, frames_per_decision // 2)
+    return min(2, max(1, frames_per_decision // 2))
 
 
 def action(raw):
@@ -25,10 +28,12 @@ def action(raw):
     return number
 
 
-def load_model(directory, device):
+def load_model(directory, device, ov_threads=None):
     options = dict(local_files_only=True, trust_remote_code=False)
     if (Path(directory) / 'openvino_language_model.xml').is_file():
         from optimum.intel.openvino import OVModelForVisualCausalLM
+        if device.upper() == 'CPU' and ov_threads:
+            options['ov_config'] = {'INFERENCE_NUM_THREADS': str(ov_threads)}
         return OVModelForVisualCausalLM.from_pretrained(directory, device=device, **options), None
 
     import torch
@@ -57,7 +62,7 @@ class QwenTurns:
         self.length = self.position = 0
         self.pending = []
 
-    def reply(self, batch, limit):
+    def reply(self, batch, limit, prefill=''):
         import torch
 
         ids = batch.input_ids
@@ -68,6 +73,10 @@ class QwenTurns:
             prefix = ids.new_tensor([boundary])
             ids = torch.cat((prefix, ids), dim=1)
             types = torch.cat((torch.zeros_like(prefix), types), dim=1)
+        if prefill:
+            suffix = ids.new_tensor([self.tokenizer.encode(prefill, add_special_tokens=False)])
+            ids = torch.cat((ids, suffix), dim=1)
+            types = torch.cat((types, torch.zeros_like(suffix)), dim=1)
         if self.length + ids.shape[1] + limit > self.capacity and self.cache is not None:
             return None
         if ids.shape[1] + limit > self.model.config.text_config.max_position_embeddings:
@@ -103,73 +112,102 @@ class QwenTurns:
                 positions = ids.new_tensor([self.length, self.position, self.position, self.position]).view(4, 1, 1)
                 self.position += 1
                 image = {}
-        return self.tokenizer.decode(output, skip_special_tokens=True)
+        return prefill + self.tokenizer.decode(output, skip_special_tokens=True)
 
 
-def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_per_decision):
+def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_per_decision, ov_threads=None):
     try:
         from transformers import AutoProcessor
         from PIL import Image
 
         instructions = '\n'.join((RULES / file).read_text() for file in ('boxing.md', f'{slot}.md'))
-        instructions += (f'\nEach action you choose is held for {frames_per_decision} consecutive game frames '
-                         f'(about {frames_per_decision/60:.2f} s at 60 frames per second) before you see the next image. '
-                         f'Your boxer moves about 1 pixel per frame in the chosen direction. '
-                         f'An action with FIRE presses fire for the first {press_frames(frames_per_decision)} frames '
-                         'and then releases it, so every FIRE action throws one fresh punch.')
+        if frames_per_decision == 1:
+            instructions += ('\nEach action you choose is applied for 1 game frame '
+                             '(about 0.02 s at 60 frames per second) before you see the next image. '
+                             'Your boxer moves about 1 pixel per frame in the chosen direction. '
+                             'FIRE is not automatically released on a 1-frame hold, so follow a FIRE step '
+                             'with a non-FIRE step before punching again.')
+        else:
+            pressed = press_frames(frames_per_decision)
+            instructions += (f'\nEach action you choose is held for {frames_per_decision} consecutive game frames '
+                             f'(about {frames_per_decision/60:.2f} s at 60 frames per second) before you see the next image. '
+                             'Your boxer moves about 1 pixel per frame in the chosen direction. '
+                             f'An action with FIRE presses fire for the first {pressed} '
+                             f'{"frame" if pressed == 1 else "frames"} '
+                             'and then releases it, so every FIRE action throws one fresh punch.')
         processor = AutoProcessor.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
-        model, input_device = load_model(directory, device)
+        model, input_device = load_model(directory, device, ov_threads=ov_threads)
         turns = QwenTurns(model, processor) if model.config.model_type == 'qwen3_5' else None
-        def generate(frame, prompt, limit):
-            image = Image.fromarray(frame)
-            image = image.resize((image.width*IMAGE_SCALE, image.height*IMAGE_SCALE), Image.Resampling.NEAREST)
-            message = [{'role': 'user', 'content': [{'type': 'image', 'image': image},
-                       {'type': 'text', 'text': prompt}]}]
+
+        def generate(frames, prompt, limit, prefill=''):
+            content = []
+            for frame in frames:
+                image = Image.fromarray(frame)
+                image = image.resize((image.width*IMAGE_SCALE, image.height*IMAGE_SCALE), Image.Resampling.NEAREST)
+                content.append({'type': 'image', 'image': image})
+            content.append({'type': 'text', 'text': prompt})
+            message = [{'role': 'user', 'content': content}]
             batch = processor.apply_chat_template(message, tokenize=True, enable_thinking=False,
                     add_generation_prompt=True, return_dict=True, return_tensors='pt')
             if input_device is not None:
                 batch = batch.to(input_device)
             if turns is not None:
-                return turns.reply(batch, limit)
+                return turns.reply(batch, limit, prefill=prefill)
+            if prefill:
+                import torch
+                suffix = batch.input_ids.new_tensor([processor.tokenizer.encode(prefill, add_special_tokens=False)])
+                batch['input_ids'] = torch.cat((batch.input_ids, suffix), dim=1)
+                if 'attention_mask' in batch:
+                    batch['attention_mask'] = torch.cat((batch.attention_mask, torch.ones_like(suffix)), dim=1)
             tokens = model.generate(**batch, max_new_tokens=limit, do_sample=False)
             prefix = 0 if getattr(model.config, 'is_encoder_decoder', False) else batch.input_ids.shape[1]
-            return processor.decode(tokens[0, prefix:].tolist(), skip_special_tokens=True)
+            return prefill + processor.decode(tokens[0, prefix:].tolist(), skip_special_tokens=True)
 
         budget = f'Each game step has a limited generation budget of at most {max_new_tokens} new tokens.'
-        note = generate(initial_frame, instructions + '\n' + budget +
+        note = generate([initial_frame], instructions + '\n' + budget +
                         '\nPre-match planning only: the JSON rule applies during gameplay, not to this note. '
                         'Write a short practical reminder to yourself for choosing joystick inputs from future frames. '
-                        'Use plain text; do not choose an action yet.', 256)
+                        'Use plain text; do not choose an action yet.', 96)
         print(note)
         pipe.send(('ready', ''))
         history = []
         previous_return = 0
-        unproductive = 0
+        stalled_steps = 0
+        stall_limit = max(4, round(60 / frames_per_decision))
+        previous_frame = initial_frame
         while True:
             frame, state = pipe.recv()
             if 'last_applied' in state:
                 applied = state['last_applied']
                 current_return = state['returns'][slot]
                 if current_return != previous_return:
-                    unproductive = 0
-                elif history and history[-1] == applied:
-                    unproductive += 1
+                    stalled_steps = 0
                 else:
-                    unproductive = 1
+                    stalled_steps += 1
                 history.append(applied)
                 previous_return = current_return
             prompt = ('Current state: ' + json.dumps(state) + '\n' + budget + ' Return only the required action JSON.')
-            if unproductive >= 60:
-                prompt = (f'Input {applied} repeated for {unproductive} steps without a score change. Re-check the image: '
+            if stalled_steps >= stall_limit:
+                recent = history[-stall_limit:]
+                if len(set(recent)) == 1:
+                    lead = f'Input {applied} repeated for {stalled_steps} steps without a score change.'
+                else:
+                    lead = f'No score change for {stalled_steps} steps (recent inputs: {recent[-6:]}).'
+                prompt = (f'{lead} Re-check the image: '
                           'if the opponent is out of reach, keep closing the distance without FIRE; '
                           'if within reach, move up or down with FIRE to try another glove row.\n' + prompt)
-            raw = generate(frame, prompt, max_new_tokens) if turns is not None else None
+            raw = generate([frame], prompt, max_new_tokens, prefill=ACTION_PREFILL) if turns is not None else None
             if raw is None:
                 if turns is not None:
                     turns.reset()
+                reset_frames = [previous_frame, frame] if previous_frame is not None and history else [frame]
+                image_note = 'Images: previous frame, then current frame.\n' if len(reset_frames) == 2 else ''
+                recent_history = history[-HISTORY_WINDOW:]
                 prompt = (instructions + '\nYour pre-match reminder: ' + json.dumps(note) +
-                          '\nYour applied actions, oldest first: ' + json.dumps(history, separators=(',', ':')) + '\n' + prompt)
-                raw = generate(frame, prompt, max_new_tokens)
+                          '\nYour recent applied actions, oldest first: ' + json.dumps(recent_history, separators=(',', ':')) +
+                          '\n' + image_note + prompt)
+                raw = generate(reset_frames, prompt, max_new_tokens, prefill=ACTION_PREFILL)
+            previous_frame = frame
             pipe.send(('result', raw[:256]))
     except EOFError:
         pass
@@ -186,10 +224,15 @@ class Players:
 
     def start(self, models, device, timeout, initial_frame, max_new_tokens, frames_per_decision):
         context = multiprocessing.get_context('spawn')
+        ov_cpu = device.upper() == 'CPU' and sum(
+            (Path(directory) / 'openvino_language_model.xml').is_file() for directory in models.values()
+        ) > 1
+        ov_threads = max(1, (os.cpu_count() or 2) // 2) if ov_cpu else None
         for slot, directory in models.items():
             channel, child = context.Pipe()
             process = context.Process(target=worker, args=(child, directory, device, slot, initial_frame,
-                                                           max_new_tokens, frames_per_decision), daemon=True)
+                                                           max_new_tokens, frames_per_decision, ov_threads),
+                                      daemon=True)
             process.start()
             child.close()
             self.channels[slot] = channel
@@ -208,13 +251,17 @@ class Players:
             process.kill()
         self.channels.pop(slot).close()
 
-    def decide(self, frame, state, timeout, last_applied=None):
+    def decide(self, frame, state, timeout, last_applied=None, last_rewards=None):
         decisions = {slot: dict(action=0, status='disabled', raw='', latency_ms=None) for slot in self.processes}
         pending = {}
         for slot, channel in list(self.channels.items()):
             started = monotonic()
             try:
-                private_state = dict(state, last_applied=last_applied[slot]) if last_applied and slot in last_applied else state
+                private_state = dict(state)
+                if last_applied and slot in last_applied:
+                    private_state['last_applied'] = last_applied[slot]
+                if last_rewards and slot in last_rewards:
+                    private_state['last_reward'] = last_rewards[slot]
                 channel.send((frame, private_state))
                 pending[channel] = (slot, started)
             except (EOFError, OSError):
@@ -226,10 +273,7 @@ class Players:
             for channel, (slot, started) in list(pending.items()):
                 elapsed = monotonic() - started
                 item = decisions[slot]
-                if elapsed >= timeout:
-                    item['status'] = 'timeout'
-                    self.disable(slot)
-                elif channel in ready:
+                if channel in ready:
                     try:
                         status, raw = channel.recv()
                         item['raw'] = raw
@@ -242,6 +286,9 @@ class Players:
                     except (EOFError, OSError):
                         item['status'] = 'error'
                         self.disable(slot)
+                elif elapsed >= timeout:
+                    item['status'] = 'timeout'
+                    self.disable(slot)
                 else:
                     continue
                 item['latency_ms'] = round(elapsed*1000, 2)
