@@ -8,7 +8,7 @@ from time import sleep
 import numpy as np
 
 from mk_duel.__main__ import arguments
-from mk_duel.agents import BOT_MODEL, RANDOM_MODEL, Players, action, press_frames, summarize_history
+from mk_duel.agents import BOT_MODEL, RANDOM_MODEL, Players, action, boxer_positions, press_frames, summarize_history
 from mk_duel.bot import BoxingBot, locate_boxers
 from mk_duel.recording import recording
 
@@ -149,6 +149,10 @@ class BoxingTests(unittest.TestCase):
         white, black = locate_boxers(frame)
         self.assertIsNotNone(white)
         self.assertIsNotNone(black)
+        pos_p1 = boxer_positions(frame, 'first_0')
+        pos_p2 = boxer_positions(frame, 'second_0')
+        self.assertEqual(pos_p1, {'me': [44.5, 69.5], 'opp': [109.5, 139.5], 'dx': 65.0, 'dy': 70.0})
+        self.assertEqual(pos_p2, {'me': [109.5, 139.5], 'opp': [44.5, 69.5], 'dx': -65.0, 'dy': -70.0})
         # Far apart -> white approaches down-right (8), black approaches up-left (7).
         self.assertEqual(BoxingBot('first_0').decide(frame), 8)
         self.assertEqual(BoxingBot('second_0').decide(frame), 7)

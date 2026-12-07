@@ -6,7 +6,7 @@ from multiprocessing.connection import wait
 from pathlib import Path
 from time import monotonic
 
-from .bot import BoxingBot
+from .bot import BoxingBot, locate_boxers
 
 
 RULES = Path(__file__).with_name('instructions')
@@ -41,6 +41,21 @@ def is_builtin_model(spec):
 
 def press_frames(frames_per_decision):
     return min(2, max(1, frames_per_decision // 2))
+
+
+def boxer_positions(frame, slot):
+    white, black = locate_boxers(frame)
+    me, opp = (white, black) if slot == 'first_0' else (black, white)
+    if me is None or opp is None:
+        return None
+    mx, my = me
+    ox, oy = opp
+    return {
+        'me': [round(mx, 1), round(my, 1)],
+        'opp': [round(ox, 1), round(oy, 1)],
+        'dx': round(ox - mx, 1),
+        'dy': round(oy - my, 1),
+    }
 
 
 def summarize_history(history, max_runs=6):
@@ -270,7 +285,11 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
                     stalled_steps += 1
                 history.append(applied)
                 previous_return = current_return
-            prompt = ('Current state: ' + json.dumps(state) + '\n' + budget +
+            vlm_state = dict(state)
+            positions = boxer_positions(frame, slot)
+            if positions is not None:
+                vlm_state['positions'] = positions
+            prompt = ('Current state: ' + json.dumps(vlm_state) + '\n' + budget +
                       ' Return only the required JSON: {"me":"<pos>","opp":"<pos>","action":N}.')
             stalled = stalled_steps >= stall_limit
             temperature = STALL_TEMPERATURE if stalled else 0.0
