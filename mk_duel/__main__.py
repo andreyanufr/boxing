@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
 
-from .agents import RANDOM_MODEL, RELEASE, Players, is_random_model, press_frames
+from .agents import BOT_MODEL, RANDOM_MODEL, RELEASE, Players, builtin_model_name, is_builtin_model, press_frames
 from .boxing import ROM_ROOT, open_game
 from .recording import recording
 
@@ -19,7 +19,7 @@ def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ('--model1', '--model2'):
         parser.add_argument(option, required=True, type=Path,
-                            help=f'local model directory or "{RANDOM_MODEL}" for a random-action player')
+                            help=f'local model directory, "{RANDOM_MODEL}", or "{BOT_MODEL}"')
     parser.add_argument('--rom-root', type=Path, default=ROM_ROOT)
     parser.add_argument('--device', default='CPU')
     parser.add_argument('--seed', type=int, default=1)
@@ -40,17 +40,17 @@ def arguments(argv=None):
     if args.seed < 0 or args.output.suffix.lower() != '.mp4':
         parser.error('use a nonnegative seed and an .mp4 output')
     for path in (args.model1, args.model2):
-        if not is_random_model(path) and not path.is_dir():
+        if not is_builtin_model(path) and not path.is_dir():
             parser.error(f'local model directory not found: {path}')
     return args
 
 
 def run(args):
     models = {
-        slot: RANDOM_MODEL if is_random_model(path) else path.resolve()
+        slot: builtin_model_name(path) or path.resolve()
         for slot, path in (('first_0', args.model1), ('second_0', args.model2))
     }
-    names = {slot: RANDOM_MODEL if is_random_model(path) else path.name for slot, path in models.items()}
+    names = {slot: builtin_model_name(path) or path.name for slot, path in models.items()}
     manifest = {**vars(args), 'models': models, 'backend': 'boxing_v2.parallel_env',
                 'versions': {name: version(name) for name in ('pettingzoo', 'ale-py', 'multi-agent-ale-py',
                              'openvino', 'optimum-intel', 'transformers', 'pillow', 'numpy')}}

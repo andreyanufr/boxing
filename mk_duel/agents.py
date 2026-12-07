@@ -6,9 +6,13 @@ from multiprocessing.connection import wait
 from pathlib import Path
 from time import monotonic
 
+from .bot import BoxingBot
+
 
 RULES = Path(__file__).with_name('instructions')
 RANDOM_MODEL = 'random'
+BOT_MODEL = 'bot'
+BUILTIN_MODELS = {RANDOM_MODEL, BOT_MODEL}
 IMAGE_SCALE = 2
 HISTORY_WINDOW = 40
 MAX_CACHE_TURNS = 8
@@ -18,8 +22,21 @@ ACTION_PREFILL = '{"me":"'
 RELEASE = {1: 0, **{fire: fire - 8 for fire in range(10, 18)}}
 
 
+def builtin_model_name(spec):
+    name = str(spec).lower()
+    return name if name in BUILTIN_MODELS else None
+
+
 def is_random_model(spec):
-    return str(spec).lower() == RANDOM_MODEL
+    return builtin_model_name(spec) == RANDOM_MODEL
+
+
+def is_bot_model(spec):
+    return builtin_model_name(spec) == BOT_MODEL
+
+
+def is_builtin_model(spec):
+    return builtin_model_name(spec) is not None
 
 
 def press_frames(frames_per_decision):
@@ -174,6 +191,12 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
             while True:
                 pipe.recv()
                 pipe.send(('result', json.dumps({'action': rng.randrange(18)})))
+        if is_bot_model(directory):
+            bot = BoxingBot(slot)
+            pipe.send(('ready', ''))
+            while True:
+                frame, state = pipe.recv()
+                pipe.send(('result', json.dumps({'action': bot.decide(frame, state)})))
 
         from transformers import AutoProcessor
         from PIL import Image
@@ -290,7 +313,7 @@ class Players:
     def start(self, models, device, timeout, initial_frame, max_new_tokens, frames_per_decision, seed=None):
         context = multiprocessing.get_context('spawn')
         ov_cpu = device.upper() == 'CPU' and sum(
-            not is_random_model(directory) and (Path(directory) / 'openvino_language_model.xml').is_file()
+            not is_builtin_model(directory) and (Path(directory) / 'openvino_language_model.xml').is_file()
             for directory in models.values()
         ) > 1
         ov_threads = max(1, (os.cpu_count() or 2) // 2) if ov_cpu else None
