@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
 
-from .agents import RELEASE, Players, press_frames
+from .agents import RANDOM_MODEL, RELEASE, Players, is_random_model, press_frames
 from .boxing import ROM_ROOT, open_game
 from .recording import recording
 
@@ -18,14 +18,15 @@ from .recording import recording
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ('--model1', '--model2'):
-        parser.add_argument(option, required=True, type=Path)
+        parser.add_argument(option, required=True, type=Path,
+                            help=f'local model directory or "{RANDOM_MODEL}" for a random-action player')
     parser.add_argument('--rom-root', type=Path, default=ROM_ROOT)
     parser.add_argument('--device', default='CPU')
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--fps', type=int, default=30)
     parser.add_argument('--max-frames', '--max-steps', dest='max_frames', type=int, default=1000,
                         help='maximum joint decision steps (default: 1000)')
-    parser.add_argument('--max-new-tokens', type=int, default=32, help='maximum generated tokens per action (default: 32)')
+    parser.add_argument('--max-new-tokens', type=int, default=40, help='maximum generated tokens per action (default: 40)')
     parser.add_argument('--frames-per-decision', type=int, default=6,
                         help='game frames each chosen action is held for (default: 6)')
     parser.add_argument('--inference-timeout-ms', type=int, default=200)
@@ -39,14 +40,17 @@ def arguments(argv=None):
     if args.seed < 0 or args.output.suffix.lower() != '.mp4':
         parser.error('use a nonnegative seed and an .mp4 output')
     for path in (args.model1, args.model2):
-        if not path.is_dir():
+        if not is_random_model(path) and not path.is_dir():
             parser.error(f'local model directory not found: {path}')
     return args
 
 
 def run(args):
-    models = {'first_0': args.model1.resolve(), 'second_0': args.model2.resolve()}
-    names = {slot: path.name for slot, path in models.items()}
+    models = {
+        slot: RANDOM_MODEL if is_random_model(path) else path.resolve()
+        for slot, path in (('first_0', args.model1), ('second_0', args.model2))
+    }
+    names = {slot: RANDOM_MODEL if is_random_model(path) else path.name for slot, path in models.items()}
     manifest = {**vars(args), 'models': models, 'backend': 'boxing_v2.parallel_env',
                 'versions': {name: version(name) for name in ('pettingzoo', 'ale-py', 'multi-agent-ale-py',
                              'openvino', 'optimum-intel', 'transformers', 'pillow', 'numpy')}}
@@ -66,7 +70,7 @@ def run(args):
         players = Players()
         stack.callback(players.close)
         players.start(models, args.device, args.startup_timeout_seconds, obs['first_0'], args.max_new_tokens,
-                      args.frames_per_decision)
+                      args.frames_per_decision, seed=args.seed)
         append = stack.enter_context(recording(args.output, args.fps, names))
         returns = dict.fromkeys(models, 0)
         last_applied = {}

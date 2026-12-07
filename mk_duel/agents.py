@@ -1,28 +1,76 @@
 import json
 import multiprocessing
 import os
+import random
 from multiprocessing.connection import wait
 from pathlib import Path
 from time import monotonic
 
 
 RULES = Path(__file__).with_name('instructions')
+RANDOM_MODEL = 'random'
 IMAGE_SCALE = 2
 HISTORY_WINDOW = 40
-ACTION_PREFILL = '{"action":'
+MAX_CACHE_TURNS = 8
+STALL_TEMPERATURE = 0.6
+ACTION_PREFILL = '{"me":"'
 # Boxing throws a punch only on a new FIRE press, so fire actions are released after the press frames.
 RELEASE = {1: 0, **{fire: fire - 8 for fire in range(10, 18)}}
+
+
+def is_random_model(spec):
+    return str(spec).lower() == RANDOM_MODEL
 
 
 def press_frames(frames_per_decision):
     return min(2, max(1, frames_per_decision // 2))
 
 
+def summarize_history(history, max_runs=6):
+    if not history:
+        return 'none'
+    runs = []
+    for item in history[-HISTORY_WINDOW:]:
+        if runs and runs[-1][0] == item:
+            runs[-1] = (item, runs[-1][1] + 1)
+        else:
+            runs.append((item, 1))
+    return ', '.join(f'{act}x{count}' if count > 1 else str(act) for act, count in runs[-max_runs:])
+
+
+def sample_token(logits, temperature=0.0, top_p=0.9):
+    import torch
+
+    if temperature <= 0:
+        return int(logits.argmax())
+    probs = torch.softmax(logits.float() / temperature, dim=-1)
+    if 0 < top_p < 1.0:
+        sorted_probs, sorted_indices = torch.sort(probs, descending=True)
+        cumulative = torch.cumsum(sorted_probs, dim=-1)
+        cutoff = cumulative > top_p
+        cutoff[1:] = cutoff[:-1].clone()
+        cutoff[0] = False
+        sorted_probs = sorted_probs.masked_fill(cutoff, 0.0)
+        sorted_probs = sorted_probs / sorted_probs.sum()
+        choice = torch.multinomial(sorted_probs, 1)
+        return int(sorted_indices[choice].item())
+    return int(torch.multinomial(probs, 1).item())
+
+
 def action(raw):
     value = json.loads(raw, object_pairs_hook=tuple)
-    if not isinstance(value, tuple) or len(value) != 1 or value[0][0] != 'action':
-        raise ValueError('expected exactly one action field')
-    number = value[0][1]
+    if not isinstance(value, tuple):
+        raise ValueError('expected a JSON object')
+    keys = [key for key, _ in value]
+    if len(keys) != len(set(keys)):
+        raise ValueError('duplicate keys in action JSON')
+    mapping = dict(value)
+    if set(mapping) not in ({'action'}, {'me', 'opp', 'action'}):
+        raise ValueError('unexpected keys in action JSON')
+    for field in ('me', 'opp'):
+        if field in mapping and (not isinstance(mapping[field], str) or not mapping[field].strip()):
+            raise ValueError(f'expected non-empty string for {field}')
+    number = mapping['action']
     if type(number) is not int or not 0 <= number < 18:
         raise ValueError('expected an action integer from 0 to 17')
     return number
@@ -59,12 +107,14 @@ class QwenTurns:
 
     def reset(self):
         self.cache = None
-        self.length = self.position = 0
+        self.length = self.position = self.turns = 0
         self.pending = []
 
-    def reply(self, batch, limit, prefill=''):
+    def reply(self, batch, limit, prefill='', temperature=0.0):
         import torch
 
+        if self.cache is not None and self.turns >= MAX_CACHE_TURNS:
+            return None
         ids = batch.input_ids
         device = ids.device
         types = batch.mm_token_type_ids
@@ -101,7 +151,7 @@ class QwenTurns:
                 self.cache = result.past_key_values
                 if self.cache is None:
                     raise RuntimeError('Qwen did not return a continuation cache')
-                token = int(result.logits[0, -1].argmax())
+                token = sample_token(result.logits[0, -1], temperature=temperature)
                 if token in stop:
                     break
                 output.append(token)
@@ -112,11 +162,19 @@ class QwenTurns:
                 positions = ids.new_tensor([self.length, self.position, self.position, self.position]).view(4, 1, 1)
                 self.position += 1
                 image = {}
+        self.turns += 1
         return prefill + self.tokenizer.decode(output, skip_special_tokens=True)
 
 
-def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_per_decision, ov_threads=None):
+def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_per_decision, ov_threads=None, seed=None):
     try:
+        if is_random_model(directory):
+            rng = random.Random(f'{seed}:{slot}') if seed is not None else random.Random()
+            pipe.send(('ready', ''))
+            while True:
+                pipe.recv()
+                pipe.send(('result', json.dumps({'action': rng.randrange(18)})))
+
         from transformers import AutoProcessor
         from PIL import Image
 
@@ -139,7 +197,7 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
         model, input_device = load_model(directory, device, ov_threads=ov_threads)
         turns = QwenTurns(model, processor) if model.config.model_type == 'qwen3_5' else None
 
-        def generate(frames, prompt, limit, prefill=''):
+        def generate(frames, prompt, limit, prefill='', temperature=0.0):
             content = []
             for frame in frames:
                 image = Image.fromarray(frame)
@@ -152,14 +210,17 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
             if input_device is not None:
                 batch = batch.to(input_device)
             if turns is not None:
-                return turns.reply(batch, limit, prefill=prefill)
+                return turns.reply(batch, limit, prefill=prefill, temperature=temperature)
             if prefill:
                 import torch
                 suffix = batch.input_ids.new_tensor([processor.tokenizer.encode(prefill, add_special_tokens=False)])
                 batch['input_ids'] = torch.cat((batch.input_ids, suffix), dim=1)
                 if 'attention_mask' in batch:
                     batch['attention_mask'] = torch.cat((batch.attention_mask, torch.ones_like(suffix)), dim=1)
-            tokens = model.generate(**batch, max_new_tokens=limit, do_sample=False)
+            gen_kwargs = dict(max_new_tokens=limit, do_sample=temperature > 0)
+            if temperature > 0:
+                gen_kwargs.update(temperature=temperature, top_p=0.9)
+            tokens = model.generate(**batch, **gen_kwargs)
             prefix = 0 if getattr(model.config, 'is_encoder_decoder', False) else batch.input_ids.shape[1]
             return prefill + processor.decode(tokens[0, prefix:].tolist(), skip_special_tokens=True)
 
@@ -173,7 +234,7 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
         history = []
         previous_return = 0
         stalled_steps = 0
-        stall_limit = max(4, round(60 / frames_per_decision))
+        stall_limit = max(4, round(48 / frames_per_decision))
         previous_frame = initial_frame
         while True:
             frame, state = pipe.recv()
@@ -186,27 +247,31 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
                     stalled_steps += 1
                 history.append(applied)
                 previous_return = current_return
-            prompt = ('Current state: ' + json.dumps(state) + '\n' + budget + ' Return only the required action JSON.')
-            if stalled_steps >= stall_limit:
+            prompt = ('Current state: ' + json.dumps(state) + '\n' + budget +
+                      ' Return only the required JSON: {"me":"<pos>","opp":"<pos>","action":N}.')
+            stalled = stalled_steps >= stall_limit
+            temperature = STALL_TEMPERATURE if stalled else 0.0
+            if stalled:
                 recent = history[-stall_limit:]
                 if len(set(recent)) == 1:
-                    lead = f'Input {applied} repeated for {stalled_steps} steps without a score change.'
+                    lead = f'STALLED: action {applied} repeated for {stalled_steps} steps with 0 points. Do NOT repeat {applied}.'
                 else:
-                    lead = f'No score change for {stalled_steps} steps (recent inputs: {recent[-6:]}).'
-                prompt = (f'{lead} Re-check the image: '
-                          'if the opponent is out of reach, keep closing the distance without FIRE; '
-                          'if within reach, move up or down with FIRE to try another glove row.\n' + prompt)
-            raw = generate([frame], prompt, max_new_tokens, prefill=ACTION_PREFILL) if turns is not None else None
+                    lead = f'STALLED: no score change for {stalled_steps} steps (recent: {summarize_history(recent)}).'
+                prompt = (f'{lead} Look carefully at where your boxer and the opponent are in the image. '
+                          'If you are not right beside the opponent horizontally, STOP pressing FIRE and use a movement-only action (2-9) to approach them. '
+                          'If you are pinned against an orange border, move toward the opponent and ring center.\n' + prompt)
+            force_reset = stalled and stalled_steps % stall_limit == 0
+            raw = (generate([frame], prompt, max_new_tokens, prefill=ACTION_PREFILL, temperature=temperature)
+                   if turns is not None and not force_reset else None)
             if raw is None:
                 if turns is not None:
                     turns.reset()
                 reset_frames = [previous_frame, frame] if previous_frame is not None and history else [frame]
                 image_note = 'Images: previous frame, then current frame.\n' if len(reset_frames) == 2 else ''
-                recent_history = history[-HISTORY_WINDOW:]
                 prompt = (instructions + '\nYour pre-match reminder: ' + json.dumps(note) +
-                          '\nYour recent applied actions, oldest first: ' + json.dumps(recent_history, separators=(',', ':')) +
+                          '\nYour recent applied actions (oldest first): ' + summarize_history(history) +
                           '\n' + image_note + prompt)
-                raw = generate(reset_frames, prompt, max_new_tokens, prefill=ACTION_PREFILL)
+                raw = generate(reset_frames, prompt, max_new_tokens, prefill=ACTION_PREFILL, temperature=temperature)
             previous_frame = frame
             pipe.send(('result', raw[:256]))
     except EOFError:
@@ -222,16 +287,17 @@ class Players:
         self.processes = {}
         self.channels = {}
 
-    def start(self, models, device, timeout, initial_frame, max_new_tokens, frames_per_decision):
+    def start(self, models, device, timeout, initial_frame, max_new_tokens, frames_per_decision, seed=None):
         context = multiprocessing.get_context('spawn')
         ov_cpu = device.upper() == 'CPU' and sum(
-            (Path(directory) / 'openvino_language_model.xml').is_file() for directory in models.values()
+            not is_random_model(directory) and (Path(directory) / 'openvino_language_model.xml').is_file()
+            for directory in models.values()
         ) > 1
         ov_threads = max(1, (os.cpu_count() or 2) // 2) if ov_cpu else None
         for slot, directory in models.items():
             channel, child = context.Pipe()
             process = context.Process(target=worker, args=(child, directory, device, slot, initial_frame,
-                                                           max_new_tokens, frames_per_decision, ov_threads),
+                                                           max_new_tokens, frames_per_decision, ov_threads, seed),
                                       daemon=True)
             process.start()
             child.close()
