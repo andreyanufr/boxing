@@ -35,25 +35,40 @@ Use screen coordinates (`X` increases right, `Y` increases down; directions are 
 - **No True Stun:** Hitting the opponent's head does **not** disable their controls—expect immediate counter-punches.
 - **Follow-Up (Juggling):** A head hit knocks the opponent backward and slightly sideways. Immediately press `FIRE` again (or step forward + `FIRE`) to chain alternating punches before they recover.
 - **Corner/Rope Trapping:** Herd the opponent against the **orange ring borders** or corners so knockback cannot push them out of reach, allowing continuous 2-point combos.
-- **Damage Recovery & Anti-Trapping:** If hit, do not trade blindly in the same lane—sidestep (`Up`/`Down`) immediately to break their combo line. Never let your back touch the **orange ring border**; circle laterally along the orange edge toward open space and cut diagonally back to ring center.
+- **Damage Recovery & Anti-Trapping:** If you were just hit (`last_reward < 0`) or your back is near an **orange ring border**, **immediately stop repeating your previous action and stop pressing Fire**:
+  - **Never push into the orange border** (e.g., do not press `Right` or `Right + Fire` when pinned on the right edge, or `Left` / `Left + Fire` on the left edge).
+  - **Never just move up and down along the edge**—pacing vertically against a border keeps you trapped so the opponent can hit you repeatedly in every edge and corner position.
+  - **Escape diagonally toward the ring center:** Use a movement-only diagonal (`6`–`9`) angled **away from the border and around the opponent** (e.g., `Up-Left` `7` or `Down-Left` `9` from the right border; `Up-Right` `6` or `Down-Right` `8` from the left border) to break out into open space before re-engaging.
 
 ## 5. Action Space (`0`–`17`)
-Select **one** integer per step (inputs do not persist across steps):
+Select **one** integer per step (inputs do not persist across steps). Note that it is sometimes better to move diagonally (`6`–`9`, or `14`–`17` while attacking) to adjust both horizontal and vertical positions simultaneously, close distance faster, or evade while repositioning.
 
-| ID | Action | ID | Action | ID | Action |
-|---|---|---|---|---|---|
-| `0` | Neutral | `6` | Up-Right | `12` | Left + Fire |
-| `1` | Fire | `7` | Up-Left | `13` | Down + Fire |
-| `2` | Up | `8` | Down-Right | `14` | Up-Right + Fire |
-| `3` | Right | `9` | Down-Left | `15` | Up-Left + Fire |
-| `4` | Left | `10` | Up + Fire | `16` | Down-Right + Fire |
-| `5` | Down | `11` | Right + Fire | `17` | Down-Left + Fire |
+| ID | Action |
+|---|---|
+| `0` | Neutral |
+| `1` | Fire |
+| `2` | Up |
+| `3` | Right |
+| `4` | Left |
+| `5` | Down |
+| `6` | Up-Right |
+| `7` | Up-Left |
+| `8` | Down-Right |
+| `9` | Down-Left |
+| `10` | Up + Fire |
+| `11` | Right + Fire |
+| `12` | Left + Fire |
+| `13` | Down + Fire |
+| `14` | Up-Right + Fire |
+| `15` | Up-Left + Fire |
+| `16` | Down-Right + Fire |
+| `17` | Down-Left + Fire |
 
 ## 6. Step-by-Step Decision Loop
 1. Identify your boxer (white or black), the opponent, and your proximity to the orange ring border in the latest frame.
 2. Check the top HUD for current score and remaining time.
 3. Check relative positions: ensure you are horizontally beside the opponent (not stacked vertically) and align your glove's `Y` row with their head.
-4. Move without fire (`2`–`9`) if out of reach, stacked vertically, or switching sides; align and attack (`1` or `10`–`17`) when beside them in reach; evade if pinned against the orange border or hit.
+4. Move without fire (`2`–`9`) if out of reach, stacked vertically, or switching sides—it is sometimes better to move diagonally (`6`–`9`), especially when the boxers are far apart so you close distance toward the center of the ring; align and attack (`1` or `10`–`17`) when beside them in reach; if pinned against an orange border or hit (`last_reward < 0`), do not pace up and down along the edge or push into the wall—immediately escape diagonally (`6`–`9`) away from the border toward the ring center without pressing Fire.
 5. Verify hit results visually on the next frame (never assume a hit from animation alone).
 
 ## 7. Required Output Format

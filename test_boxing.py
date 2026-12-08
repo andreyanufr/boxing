@@ -8,7 +8,7 @@ from time import sleep
 import numpy as np
 
 from mk_duel.__main__ import arguments
-from mk_duel.agents import BOT_MODEL, RANDOM_MODEL, Players, action, press_frames, summarize_history
+from mk_duel.agents import BOT_MODEL, RANDOM_MODEL, Players, action, bot_opponent_briefing, press_frames, summarize_history
 from mk_duel.bot import BoxingBot, locate_boxers
 from mk_duel.recording import recording
 
@@ -48,6 +48,12 @@ class BoxingTests(unittest.TestCase):
         self.assertEqual(summarize_history([8, 8, 8, 11, 11]), '8x3, 11x2')
         self.assertEqual(summarize_history([10] * 40), '10x40')
         self.assertEqual(summarize_history([1, 2, 3, 4, 5, 6, 7], max_runs=3), '5, 6, 7')
+
+    def test_bot_opponent_briefing(self):
+        briefing = bot_opponent_briefing()
+        self.assertIn('class BoxingBot', briefing)
+        self.assertIn('def locate_boxers', briefing)
+        self.assertIn('GLOVE_OFFSET_Y', briefing)
 
     def test_independent_decisions(self):
         for raw, status, applied in [('{"action":4}', 'ok', 4), ('bad', 'invalid', 0)]:
@@ -168,5 +174,36 @@ class BoxingTests(unittest.TestCase):
             self.assertEqual(result['first_0']['action'], 8)
             self.assertEqual(result['second_0']['status'], 'ok')
             self.assertIn(result['second_0']['action'], range(18))
+        finally:
+            players.close()
+
+    def test_random_warmup_cli_and_decisions(self):
+        default_args = arguments(['--model1', BOT_MODEL, '--model2', RANDOM_MODEL])
+        self.assertEqual(default_args.random_warmup, 0)
+
+        warmup_args = arguments(['--model1', BOT_MODEL, '--model2', RANDOM_MODEL, '--random-warmup', '3'])
+        self.assertEqual(warmup_args.random_warmup, 3)
+
+        with self.assertRaises(SystemExit):
+            arguments(['--model1', BOT_MODEL, '--model2', RANDOM_MODEL, '--random-warmup', '-1'])
+
+        frame = np.full((210, 160, 3), (110, 156, 66), dtype=np.uint8)
+        frame[65:75, 40:50] = (214, 214, 214)
+        frame[135:145, 105:115] = (0, 0, 0)
+
+        players = Players()
+        try:
+            players.start({'first_0': BOT_MODEL, 'second_0': BOT_MODEL}, 'CPU', 5.0, frame, 40, 6, seed=5,
+                          random_warmup=3)
+            for step in range(3):
+                result = players.decide(frame, {'step': step, 'returns': {'first_0': 0, 'second_0': 0}}, 2.0)
+                for slot in ('first_0', 'second_0'):
+                    self.assertEqual(result[slot]['status'], 'warmup')
+                    self.assertIn(result[slot]['action'], range(18))
+            result = players.decide(frame, {'step': 3, 'returns': {'first_0': 0, 'second_0': 0}}, 2.0)
+            self.assertEqual(result['first_0']['status'], 'ok')
+            self.assertEqual(result['first_0']['action'], 8)
+            self.assertEqual(result['second_0']['status'], 'ok')
+            self.assertEqual(result['second_0']['action'], 7)
         finally:
             players.close()

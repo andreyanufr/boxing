@@ -29,6 +29,8 @@ def arguments(argv=None):
     parser.add_argument('--max-new-tokens', type=int, default=40, help='maximum generated tokens per action (default: 40)')
     parser.add_argument('--frames-per-decision', type=int, default=6,
                         help='game frames each chosen action is held for (default: 6)')
+    parser.add_argument('--random-warmup', type=int, default=0,
+                        help='number of initial steps where models choose random actions instead of generating (default: 0)')
     parser.add_argument('--inference-timeout-ms', type=int, default=200)
     parser.add_argument('--startup-timeout-seconds', type=int, default=300)
     parser.add_argument('--dry-run', action='store_true', help='require two valid decisions and record one joint step')
@@ -37,8 +39,8 @@ def arguments(argv=None):
     for key in ('max_frames', 'max_new_tokens', 'frames_per_decision', 'fps', 'startup_timeout_seconds', 'inference_timeout_ms'):
         if getattr(args, key) <= 0:
             parser.error(f'{key} must be positive')
-    if args.seed < 0 or args.output.suffix.lower() != '.mp4':
-        parser.error('use a nonnegative seed and an .mp4 output')
+    if args.seed < 0 or args.random_warmup < 0 or args.output.suffix.lower() != '.mp4':
+        parser.error('use nonnegative seed and random_warmup and an .mp4 output')
     for path in (args.model1, args.model2):
         if not is_builtin_model(path) and not path.is_dir():
             parser.error(f'local model directory not found: {path}')
@@ -70,7 +72,8 @@ def run(args):
         players = Players()
         stack.callback(players.close)
         players.start(models, args.device, args.startup_timeout_seconds, obs['first_0'], args.max_new_tokens,
-                      args.frames_per_decision, seed=args.seed)
+                      args.frames_per_decision, seed=args.seed,
+                      random_warmup=0 if args.dry_run else args.random_warmup)
         append = stack.enter_context(recording(args.output, args.fps, names))
         returns = dict.fromkeys(models, 0)
         last_applied = {}

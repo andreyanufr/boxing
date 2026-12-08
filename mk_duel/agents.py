@@ -43,6 +43,14 @@ def press_frames(frames_per_decision):
     return min(2, max(1, frames_per_decision // 2))
 
 
+def bot_opponent_briefing():
+    source = Path(__file__).with_name('bot.py').read_text().strip()
+    return ('\n## Opponent Implementation (Pre-Match Intelligence)\n'
+            'Your opponent in this match is the following rule-based Python bot:\n'
+            f'```python\n{source}\n```\n'
+            'Study its rules, thresholds, and predictable patterns to plan how to counter and beat it.')
+
+
 def summarize_history(history, max_runs=6):
     if not history:
         return 'none'
@@ -183,7 +191,8 @@ class QwenTurns:
         return prefill + self.tokenizer.decode(output, skip_special_tokens=True)
 
 
-def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_per_decision, ov_threads=None, seed=None):
+def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_per_decision,
+           ov_threads=None, seed=None, opponent_is_bot=False):
     try:
         if is_random_model(directory):
             rng = random.Random(f'{seed}:{slot}') if seed is not None else random.Random()
@@ -218,7 +227,7 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
                              'and then releases it, so every FIRE action throws one fresh punch.')
         processor = AutoProcessor.from_pretrained(directory, local_files_only=True, trust_remote_code=False)
         model, input_device = load_model(directory, device, ov_threads=ov_threads)
-        turns = QwenTurns(model, processor) if model.config.model_type == 'qwen3_5' else None
+        turns = QwenTurns(model, processor) if model.config.model_type in ('qwen3_5', 'qwen3_5_moe') else None
 
         def generate(frames, prompt, limit, prefill='', temperature=0.0):
             content = []
@@ -240,6 +249,10 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
                 batch['input_ids'] = torch.cat((batch.input_ids, suffix), dim=1)
                 if 'attention_mask' in batch:
                     batch['attention_mask'] = torch.cat((batch.attention_mask, torch.ones_like(suffix)), dim=1)
+                if 'mm_token_type_ids' in batch:
+                    batch['mm_token_type_ids'] = torch.cat((batch.mm_token_type_ids, torch.zeros_like(suffix)), dim=1)
+                if 'token_type_ids' in batch:
+                    batch['token_type_ids'] = torch.cat((batch.token_type_ids, torch.zeros_like(suffix)), dim=1)
             gen_kwargs = dict(max_new_tokens=limit, do_sample=temperature > 0)
             if temperature > 0:
                 gen_kwargs.update(temperature=temperature, top_p=0.9)
@@ -248,10 +261,12 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
             return prefill + processor.decode(tokens[0, prefix:].tolist(), skip_special_tokens=True)
 
         budget = f'Each game step has a limited generation budget of at most {max_new_tokens} new tokens.'
-        note = generate([initial_frame], instructions + '\n' + budget +
+        pre_match = instructions + (bot_opponent_briefing() if opponent_is_bot else '')
+        note = generate([initial_frame], pre_match + '\n' + budget +
                         '\nPre-match planning only: the JSON rule applies during gameplay, not to this note. '
                         'Write a short practical reminder to yourself for choosing joystick inputs from future frames. '
-                        'Use plain text; do not choose an action yet.', 96)
+                        'Use plain text; do not choose an action yet.', 256 if opponent_is_bot else 256)
+        print(directory)
         print(note)
         pipe.send(('ready', ''))
         history = []
@@ -309,8 +324,16 @@ class Players:
     def __init__(self):
         self.processes = {}
         self.channels = {}
+        self.random_warmup = 0
+        self.warmup_rngs = {}
 
-    def start(self, models, device, timeout, initial_frame, max_new_tokens, frames_per_decision, seed=None):
+    def start(self, models, device, timeout, initial_frame, max_new_tokens, frames_per_decision, seed=None,
+              random_warmup=0):
+        self.random_warmup = random_warmup
+        self.warmup_rngs = {
+            slot: random.Random(f'{seed}:warmup:{slot}') if seed is not None else random.Random()
+            for slot in models
+        }
         context = multiprocessing.get_context('spawn')
         ov_cpu = device.upper() == 'CPU' and sum(
             not is_builtin_model(directory) and (Path(directory) / 'openvino_language_model.xml').is_file()
@@ -318,9 +341,13 @@ class Players:
         ) > 1
         ov_threads = max(1, (os.cpu_count() or 2) // 2) if ov_cpu else None
         for slot, directory in models.items():
+            opponent_is_bot = any(
+                is_bot_model(other) for other_slot, other in models.items() if other_slot != slot
+            )
             channel, child = context.Pipe()
             process = context.Process(target=worker, args=(child, directory, device, slot, initial_frame,
-                                                           max_new_tokens, frames_per_decision, ov_threads, seed),
+                                                           max_new_tokens, frames_per_decision, ov_threads, seed,
+                                                           opponent_is_bot),
                                       daemon=True)
             process.start()
             child.close()
@@ -341,6 +368,16 @@ class Players:
         self.channels.pop(slot).close()
 
     def decide(self, frame, state, timeout, last_applied=None, last_rewards=None):
+        if state.get('step', 0) < self.random_warmup:
+            decisions = {}
+            for slot in self.processes:
+                if slot not in self.channels:
+                    decisions[slot] = dict(action=0, status='disabled', raw='', latency_ms=None)
+                else:
+                    choice = self.warmup_rngs[slot].randrange(18)
+                    decisions[slot] = dict(action=choice, status='warmup',
+                                           raw=json.dumps({'action': choice}), latency_ms=0.0)
+            return decisions
         decisions = {slot: dict(action=0, status='disabled', raw='', latency_ms=None) for slot in self.processes}
         pending = {}
         for slot, channel in list(self.channels.items()):
