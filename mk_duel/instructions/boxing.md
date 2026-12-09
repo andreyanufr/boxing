@@ -12,6 +12,7 @@
 ## 2. Boxer Identification
 The two boxers are top-down humanoid sprites with distinct solid colors:
 - **White Boxer** (typically Player 1) vs. **Black Boxer** (typically Player 2).
+- **Sprite Anatomy (Head & Gloves):** Each boxer has a central **head** with two **gloves** positioned symmetrically directly **above** and **below** the head (offset vertically from the head's center). The line between the head and both gloves is **always vertical**—boxers never rotate their shoulders vertically; they only face left or right horizontally, with their gloves extending horizontally forward from that vertical line when punching.
 At every frame:
 1. Locate both the white and black boxer sprites inside the orange-bordered ring.
 2. Identify your boxer by your assigned color/player role (never assume a fixed left/right side inside the ring).
@@ -23,7 +24,7 @@ Use screen coordinates (`X` increases right, `Y` increases down; directions are 
 - **Auto-Facing & Safe Side-Switching:** Boxers automatically turn to face each other horizontally based on their relative `X` positions. Because punches only travel horizontally, passing above or below the opponent (`Up`/`Down` + `Left`/`Right`) is a safe way to switch sides without taking hits, and your boxer will automatically face them once you cross to the other side.
 - **Horizontal-Only Attacks:** Punches travel strictly horizontally (left or right). **Vertical punches do not exist.** If your boxer and the opponent are stacked vertically (directly above/below each other with almost identical `X` coordinates), punching is completely useless—you must first step horizontally or diagonally (`Left`/`Right` or `6`–`9`) to get beside the opponent before attacking.
 - **Closing Distance:** If out of reach, move toward the opponent using movement-only actions (`2`–`9`). Use diagonals (`6`–`9`) only when both X and Y axes need adjustment. **Never press Fire while closing a large gap**—whiffing wastes frames.
-- **Aligning the Glove:** Facing the opponent horizontally is not enough. Align your closest glove's vertical row (`Y`) with the opponent's head:
+- **Aligning the Glove:** Facing the opponent horizontally is not enough. Because your gloves sit directly **above** and **below** your head along a fixed vertical line, your own head must be offset vertically (either slightly above or slightly below the opponent's head) so that one of your gloves lines up horizontally with the opponent's head (`Y` row):
   - Glove above opponent's head $\rightarrow$ move **Down**.
   - Glove below opponent's head $\rightarrow$ move **Up**.
 - **Attacking:**
