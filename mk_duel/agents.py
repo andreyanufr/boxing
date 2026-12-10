@@ -291,13 +291,19 @@ def worker(pipe, directory, device, slot, initial_frame, max_new_tokens, frames_
             temperature = STALL_TEMPERATURE if stalled else 0.0
             if stalled:
                 recent = history[-stall_limit:]
+                fire_count = sum(1 for act in recent if act == 1 or act >= 10)
                 if len(set(recent)) == 1:
                     lead = f'STALLED: action {applied} repeated for {stalled_steps} steps with 0 points. Do NOT repeat {applied}.'
                 else:
                     lead = f'STALLED: no score change for {stalled_steps} steps (recent: {summarize_history(recent)}).'
-                prompt = (f'{lead} Look carefully at where your boxer and the opponent are in the image. '
-                          'If you are not right beside the opponent horizontally, STOP pressing FIRE and use a movement-only action (2-9) to approach them. '
-                          'If you are pinned against an orange border, move toward the opponent and ring center.\n' + prompt)
+                if fire_count >= len(recent) // 2:
+                    advice = ('Your punches are MISSING (0 points). STOP repeating that punch and do NOT push into an orange border! '
+                              'Use a movement-only action (2-9) to change your vertical row or move diagonally toward the ring center and realign one glove with the opponent\'s nose/head.')
+                else:
+                    advice = ('You have been moving without attacking. '
+                              'If you are beside the opponent with either glove near their nose/head level, ATTACK NOW with Fire (1) or Direction+Fire (10-17) toward them! '
+                              'Otherwise move diagonally (6-9) to get beside them and align one glove with their nose/head.')
+                prompt = f'{lead} Look carefully at where your boxer and the opponent are in the image. {advice}\n' + prompt
             force_reset = stalled and stalled_steps % stall_limit == 0
             raw = (generate([frame], prompt, max_new_tokens, prefill=ACTION_PREFILL, temperature=temperature)
                    if turns is not None and not force_reset else None)
